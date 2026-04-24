@@ -1,4 +1,5 @@
 from typing import Optional, List, Tuple
+import json
 
 import cv2
 from torch import Tensor
@@ -13,6 +14,7 @@ import torchvision.transforms.functional as F
 import torchvision.transforms as transforms
 import math
 from .sthsth_dataloader import SomethingV2Dataset
+from pathlib import Path
 
 
 def get_base_stepsize(dataset_name):
@@ -44,7 +46,8 @@ def get_base_stepsize(dataset_name):
         'utokyo_xarm_bimanual_converted_externally_to_rlds': 10,
         'robo_net': 1,
         'kaist_nonprehensile_converted_externally_to_rlds': 10,
-        'stanford_mask_vit_converted_externally_to_rlds': 1,  # no groundtruth value
+        'stanford_mask_vit_converted_externally_to_rlds':
+        1,  # no groundtruth value
         'dlr_sara_pour_converted_externally_to_rlds': 10,
         'dlr_sara_grid_clamp_converted_externally_to_rlds': 10,
         'dlr_edan_shared_control_converted_externally_to_rlds': 5,
@@ -98,9 +101,35 @@ def get_display_key(dataset_name):
     return 'image'
 
 
+def load_episode_keys_from_annotations(annotation_path):
+    with open(annotation_path, "r") as f:
+        data = json.load(f)
+
+    keys = set()
+    for sample in data:
+        action_path = sample.get("actions", "")
+        if not isinstance(action_path, str) or len(action_path) == 0:
+            continue
+        norm = action_path.replace("\\", "/")
+        if norm.endswith("/actions.npy"):
+            norm = norm[:-len("/actions.npy")]
+        elif norm.endswith("actions.npy"):
+            norm = norm[:-len("actions.npy")].rstrip("/")
+        else:
+            continue
+        if "/" not in norm:
+            continue
+        task_name, ep_id = norm.rsplit("/", 1)
+        keys.add(f"{task_name}__{ep_id}")
+    return keys
+
+
 class SimpleRoboticDatasetv2(data.Dataset):
+
     def __init__(
-        self, parent_dir, dataset_name,
+        self,
+        parent_dir,
+        dataset_name,
         # segment
         random_selection,
         random_shuffle,
@@ -123,6 +152,12 @@ class SimpleRoboticDatasetv2(data.Dataset):
         image_size=256,
         # action
         load_action=False,
+        # text
+        load_text=False,
+        text_emb_path=None,
+        text_missing_ok=False,
+        train_annotations_path=None,
+        eval_annotations_path=None,
     ):
         self.image_size = image_size
         self.dataset_name = dataset_name
@@ -145,71 +180,170 @@ class SimpleRoboticDatasetv2(data.Dataset):
         self.no_aug = no_aug
 
         self.load_action = load_action
+        self.load_text = load_text
+        self.text_emb_path = text_emb_path
+        self.text_missing_ok = text_missing_ok
 
         if dataset_name == 'bair_robot_pushing':
             if train:
-                parent_dir = yaml.load(open('DATASET.yaml'), Loader=yaml.FullLoader)['bair_train_dataset']
+                parent_dir = yaml.load(
+                    open('DATASET.yaml'),
+                    Loader=yaml.FullLoader)['bair_train_dataset']
             else:
-                parent_dir = yaml.load(open('DATASET.yaml'), Loader=yaml.FullLoader)['bair_test_dataset']
+                parent_dir = yaml.load(
+                    open('DATASET.yaml'),
+                    Loader=yaml.FullLoader)['bair_test_dataset']
             self.filenames = glob.glob(os.path.join(parent_dir, '*.npz'))
             self.filenames.sort()
         elif dataset_name == 'vp2_robodesk':
-            parent_dir = yaml.load(open('DATASET.yaml'), Loader=yaml.FullLoader)['robodesk_dataset']
+            parent_dir = yaml.load(open('DATASET.yaml'),
+                                   Loader=yaml.FullLoader)['robodesk_dataset']
             if train:
-                self.filenames = glob.glob(os.path.join(parent_dir, '*', 'train*', '*.npz'))
+                self.filenames = glob.glob(
+                    os.path.join(parent_dir, '*', 'train*', '*.npz'))
             else:
-                self.filenames = glob.glob(os.path.join(parent_dir, '*', 'validation*', '*.npz'))
+                self.filenames = glob.glob(
+                    os.path.join(parent_dir, '*', 'validation*', '*.npz'))
             self.filenames.sort()
         elif dataset_name == 'vp2_robosuite':
-            parent_dir = yaml.load(open('DATASET.yaml'), Loader=yaml.FullLoader)['robosuite_dataset']
+            parent_dir = yaml.load(open('DATASET.yaml'),
+                                   Loader=yaml.FullLoader)['robosuite_dataset']
             if train:
-                self.filenames = glob.glob(os.path.join(parent_dir, 'train', '*.npz'))
+                self.filenames = glob.glob(
+                    os.path.join(parent_dir, 'train', '*.npz'))
             else:
-                self.filenames = glob.glob(os.path.join(parent_dir, 'validation', '*.npz'))
+                self.filenames = glob.glob(
+                    os.path.join(parent_dir, 'validation', '*.npz'))
             self.filenames.sort()
         elif dataset_name == 'tfds_robonet':
             if train:
-                parent_dir = yaml.load(open('DATASET.yaml'), Loader=yaml.FullLoader)['robonet_train_dataset']
+                parent_dir = yaml.load(
+                    open('DATASET.yaml'),
+                    Loader=yaml.FullLoader)['robonet_train_dataset']
             else:
-                parent_dir = yaml.load(open('DATASET.yaml'), Loader=yaml.FullLoader)['robonet_test_dataset']
+                parent_dir = yaml.load(
+                    open('DATASET.yaml'),
+                    Loader=yaml.FullLoader)['robonet_test_dataset']
             self.filenames = glob.glob(os.path.join(parent_dir, '*.npz'))
             self.filenames.sort()
+        elif dataset_name == "90":
+            self.filenames = glob.glob(
+                os.path.join(parent_dir, dataset_name, '*.npz'))
+            self.filenames.sort()
+            episode_to_views = {}
+            for files in self.filenames:
+                files = Path(files)
+                if files.stem.endswith("__hand"):
+                    epi_key, view = files.stem[:-6], "hand"
+                else:
+                    epi_key, view = files.stem[:-6], "head"
+                if epi_key not in episode_to_views:
+                    episode_to_views[epi_key] = {}
+                episode_to_views[epi_key][view] = files
+            episode_keys = sorted(episode_to_views.keys())
+
+            if train and train_annotations_path is not None:
+                train_keys = load_episode_keys_from_annotations(train_annotations_path)
+                episode_keys = [k for k in episode_keys if k in train_keys]
+            elif (not train) and eval_annotations_path is not None:
+                eval_keys = load_episode_keys_from_annotations(eval_annotations_path)
+                episode_keys = [k for k in episode_keys if k in eval_keys]
+            else:
+                if train:
+                    episode_keys = [
+                        x for i, x in enumerate(episode_keys) if i % 100 != 0
+                    ]
+                else:
+                    episode_keys = [
+                        x for i, x in enumerate(episode_keys) if i % 100 == 0
+                    ]
+            self.episode_to_views = {
+                k: episode_to_views[k]
+                for k in episode_keys
+            }
+            self.episode_keys = episode_keys
         else:
-            self.filenames = glob.glob(os.path.join(parent_dir, dataset_name, '*.npz'))
+            self.filenames = glob.glob(
+                os.path.join(parent_dir, dataset_name, '*.npz'))
             self.filenames.sort()
             if train:
-                self.filenames = [x for i, x in enumerate(self.filenames) if i % 100 != 0]
+                self.filenames = [
+                    x for i, x in enumerate(self.filenames) if i % 100 != 0
+                ]
             else:
-                self.filenames = [x for i, x in enumerate(self.filenames) if i % 100 == 0]
+                self.filenames = [
+                    x for i, x in enumerate(self.filenames) if i % 100 == 0
+                ]
             if dataset_name == 'robo_net':
-                with open('datasets/robonet/oxe_robonet_testset_filenames.txt', 'r') as f:
-                    robonet_testset = [line.strip().split()[1] for line in f.readlines()]
+                with open('datasets/robonet/oxe_robonet_testset_filenames.txt',
+                          'r') as f:
+                    robonet_testset = [
+                        line.strip().split()[1] for line in f.readlines()
+                    ]
                 original_size = len(self.filenames)
-                self.filenames = [x for x in self.filenames if os.path.basename(x) not in robonet_testset]
+                self.filenames = [
+                    x for x in self.filenames
+                    if os.path.basename(x) not in robonet_testset
+                ]
                 print(
-                    f"[SimpleRoboticDataset] Filter out {original_size - len(self.filenames)} {'train' if train else 'test'} episodes in {dataset_name}")
+                    f"[SimpleRoboticDataset] Filter out {original_size - len(self.filenames)} {'train' if train else 'test'} episodes in {dataset_name}"
+                )
         if maxsize is not None:
             self.size = maxsize
             state = random.getstate()
             random.seed(0)
-            self.filenames = random.choices(self.filenames, k=maxsize)   # !BUG: this is with replacement!
-            print(
-                f"[SimpleRoboticDataset] Randomly select {maxsize} {'train' if train else 'test'} episodes in {dataset_name}: ", self.filenames[:5])
+            if hasattr(self, "episode_keys"):
+                self.episode_keys = random.choices(self.episode_keys,
+                                                   k=maxsize)
+                self.episode_to_views = {
+                    k: self.episode_to_views[k]
+                    for k in self.episode_keys
+                }
+                print(
+                    f"[SimpleRoboticDataset] Randomly select {maxsize} {'train' if train else 'test'} episodes in {dataset_name}: ",
+                    self.episode_keys[:5])
+            else:
+                self.filenames = random.choices(
+                    self.filenames,
+                    k=maxsize)  # !BUG: this is with replacement!
+                print(
+                    f"[SimpleRoboticDataset] Randomly select {maxsize} {'train' if train else 'test'} episodes in {dataset_name}: ",
+                    self.filenames[:5])
             random.setstate(state)
         else:
-            self.size = len(self.filenames)
+            self.size = len(self.episode_keys) if hasattr(
+                self, "episode_keys") else len(self.filenames)
         self.display_key = get_display_key(dataset_name)
+
+        if self.load_text:
+            if self.dataset_name != "90":
+                raise ValueError("load_text currently only supports dataset_name == '90'.")
+            if self.text_emb_path is None:
+                raise ValueError("load_text=True requires text_emb_path.")
+            text_npz = np.load(self.text_emb_path, allow_pickle=True)
+            episode_keys = text_npz["episode_keys"]
+            text_embeds = text_npz["text_embeds"].astype(np.float32)
+            if episode_keys.shape[0] != text_embeds.shape[0]:
+                raise ValueError(
+                    f"text embedding file mismatch: keys={episode_keys.shape[0]} embeds={text_embeds.shape[0]}"
+                )
+            self.text_embed_map = {str(k): text_embeds[i] for i, k in enumerate(episode_keys)}
+            self.text_embed_dim = int(text_embeds.shape[1])
+
         if self.size == 0:
             raise ValueError(
-                f"[SimpleRoboticDataset] No {'train' if train else 'test'} episodes found in {dataset_name}")
+                f"[SimpleRoboticDataset] No {'train' if train else 'test'} episodes found in {dataset_name}"
+            )
         print(
-            f"[SimpleRoboticDataset] Find {self.size} {'train' if train else 'test'} episodes with stepsize {stepsize} in {dataset_name}")
+            f"[SimpleRoboticDataset] Find {self.size} {'train' if train else 'test'} episodes with stepsize {stepsize} in {dataset_name}"
+        )
 
     def set_horizon(self, horizon):
         self.segment_horizon = horizon
 
     @staticmethod
-    def get_crop_params(img: Tensor, scale: List[float], ratio: List[float]) -> Tuple[int, int, int, int]:
+    def get_crop_params(img: Tensor, scale: List[float],
+                        ratio: List[float]) -> Tuple[int, int, int, int]:
         """Get parameters for ``crop`` for a random sized crop.
 
         Args:
@@ -223,19 +357,21 @@ class SimpleRoboticDatasetv2(data.Dataset):
         """
         _, height, width = F.get_dimensions(img)
         # area = height * width
-        area = min(height, width) ** 2
+        area = min(height, width)**2
 
         log_ratio = torch.log(torch.tensor(ratio))
         for _ in range(10):
-            target_area = area * torch.empty(1).uniform_(scale[0], scale[1]).item()
-            aspect_ratio = torch.exp(torch.empty(1).uniform_(log_ratio[0], log_ratio[1])).item()
+            target_area = area * torch.empty(1).uniform_(scale[0],
+                                                         scale[1]).item()
+            aspect_ratio = torch.exp(
+                torch.empty(1).uniform_(log_ratio[0], log_ratio[1])).item()
 
             w = int(round(math.sqrt(target_area * aspect_ratio)))
             h = int(round(math.sqrt(target_area / aspect_ratio)))
 
             if 0 < w <= width and 0 < h <= height:
-                i = torch.randint(0, height - h + 1, size=(1,)).item()
-                j = torch.randint(0, width - w + 1, size=(1,)).item()
+                i = torch.randint(0, height - h + 1, size=(1, )).item()
+                j = torch.randint(0, width - w + 1, size=(1, )).item()
                 return i, j, h, w
 
         # Fallback to central crop
@@ -259,7 +395,8 @@ class SimpleRoboticDatasetv2(data.Dataset):
         contrast: Optional[List[float]],
         saturation: Optional[List[float]],
         hue: Optional[List[float]],
-    ) -> Tuple[Tensor, Optional[float], Optional[float], Optional[float], Optional[float]]:
+    ) -> Tuple[Tensor, Optional[float], Optional[float], Optional[float],
+               Optional[float]]:
         """Get the parameters for the randomized transform to be applied on image.
 
         Args:
@@ -278,10 +415,14 @@ class SimpleRoboticDatasetv2(data.Dataset):
         """
         fn_idx = torch.randperm(4)
 
-        b = None if brightness is None else float(torch.empty(1).uniform_(brightness[0], brightness[1]))
-        c = None if contrast is None else float(torch.empty(1).uniform_(contrast[0], contrast[1]))
-        s = None if saturation is None else float(torch.empty(1).uniform_(saturation[0], saturation[1]))
-        h = None if hue is None else float(torch.empty(1).uniform_(hue[0], hue[1]))
+        b = None if brightness is None else float(
+            torch.empty(1).uniform_(brightness[0], brightness[1]))
+        c = None if contrast is None else float(
+            torch.empty(1).uniform_(contrast[0], contrast[1]))
+        s = None if saturation is None else float(
+            torch.empty(1).uniform_(saturation[0], saturation[1]))
+        h = None if hue is None else float(
+            torch.empty(1).uniform_(hue[0], hue[1]))
 
         return fn_idx, b, c, s, h
 
@@ -294,8 +435,12 @@ class SimpleRoboticDatasetv2(data.Dataset):
             else:
                 stepsize = self.stepsize
 
-            start = np.random.randint(max(len(episode) - stepsize * segment_length + 1, 1))
-            images = [episode[min(start + stepsize * i, len(episode) - 1)] for i in range(segment_length)]
+            start = np.random.randint(
+                max(len(episode) - stepsize * segment_length + 1, 1))
+            images = [
+                episode[min(start + stepsize * i,
+                            len(episode) - 1)] for i in range(segment_length)
+            ]
             images = images[-1:] + images  # last frame as goal
             if action is not None:
                 raise NotImplementedError
@@ -308,9 +453,15 @@ class SimpleRoboticDatasetv2(data.Dataset):
             else:
                 stepsize = self.stepsize
 
-            start = np.random.randint(max(len(episode) - stepsize * self.segment_horizon + 1, 1))
-            idx = np.random.choice(self.segment_horizon, self.segment_length, replace=False)
-            images = [episode[min(start + stepsize * i, len(episode) - 1)] for i in idx]
+            start = np.random.randint(
+                max(len(episode) - stepsize * self.segment_horizon + 1, 1))
+            idx = np.random.choice(self.segment_horizon,
+                                   self.segment_length,
+                                   replace=False)
+            images = [
+                episode[min(start + stepsize * i,
+                            len(episode) - 1)] for i in idx
+            ]
             if action is not None:
                 raise NotImplementedError
             else:
@@ -322,18 +473,31 @@ class SimpleRoboticDatasetv2(data.Dataset):
             else:
                 stepsize = self.stepsize
 
-            start = np.random.randint(max(len(episode) - stepsize * self.segment_horizon + 1, 1))
-            all_images = [step for step in episode[start: start + stepsize * self.segment_horizon]]
-            context_images = all_images[:stepsize * self.context_length:stepsize]
+            start = np.random.randint(
+                max(len(episode) - stepsize * self.segment_horizon + 1, 1))
+            all_images = [
+                step for step in episode[start:start +
+                                         stepsize * self.segment_horizon]
+            ]
+            context_images = all_images[:stepsize *
+                                        self.context_length:stepsize]
             after_images = all_images[stepsize * self.context_length:]
-            idx = np.random.choice(len(after_images), min(
-                len(after_images), self.segment_length - self.context_length), replace=False)
+            idx = np.random.choice(
+                len(after_images),
+                min(len(after_images),
+                    self.segment_length - self.context_length),
+                replace=False)
             idx = np.sort(idx)
             after_images = [after_images[i] for i in idx]
             images = context_images + after_images
             if action is not None:
-                all_actions = [action for action in action[start: start + stepsize * self.segment_horizon]]
-                context_actions = all_actions[:stepsize * self.context_length:stepsize]
+                all_actions = [
+                    action
+                    for action in action[start:start +
+                                         stepsize * self.segment_horizon]
+                ]
+                context_actions = all_actions[:stepsize *
+                                              self.context_length:stepsize]
                 after_actions = all_actions[stepsize * self.context_length:]
                 after_actions = [after_actions[i] for i in idx]
                 actions = context_actions + after_actions
@@ -347,10 +511,18 @@ class SimpleRoboticDatasetv2(data.Dataset):
                 stepsize = self.stepsize
 
             # use EvalDataset for downstream task fixed evaluation
-            start = np.random.randint(max(len(episode) - stepsize * self.segment_length + 1, 1))
-            images = [step for step in episode[start: start + stepsize * self.segment_length: stepsize]]
+            start = np.random.randint(
+                max(len(episode) - stepsize * self.segment_length + 1, 1))
+            images = [
+                step
+                for step in episode[start:start +
+                                    stepsize * self.segment_length:stepsize]
+            ]
             if action is not None:
-                actions = [action for action in action[start: start + stepsize * self.segment_length: stepsize]]
+                actions = [
+                    action for action in action[start:start + stepsize *
+                                                self.segment_length:stepsize]
+                ]
             else:
                 actions = None
 
@@ -362,16 +534,18 @@ class SimpleRoboticDatasetv2(data.Dataset):
         return images, actions
 
     def data_augmentation(self, images):
-        i, j, h, w = self.get_crop_params(images, self.random_resized_crop_scale, self.random_resized_crop_ratio)
+        i, j, h, w = self.get_crop_params(images,
+                                          self.random_resized_crop_scale,
+                                          self.random_resized_crop_ratio)
 
         fn_idx, brightness_factor, contrast_factor, saturation_factor, hue_factor = self.get_jittor_params(
-            self.brightness, self.contrast, self.saturation, self.hue
-        )
+            self.brightness, self.contrast, self.saturation, self.hue)
         new_images = []
         transform = transforms.ToPILImage()
         tensor = transforms.ToTensor()
         for image in images:
-            image = F.resized_crop(image, i, j, h, w, [self.image_size, self.image_size])
+            image = F.resized_crop(image, i, j, h, w,
+                                   [self.image_size, self.image_size])
             image = transform(image / 255)
             for fn_id in fn_idx:
                 if fn_id == 0 and brightness_factor is not None:
@@ -395,30 +569,66 @@ class SimpleRoboticDatasetv2(data.Dataset):
 
     def __getitem__(self, item):
         id = np.random.randint(self.size)
-        episode = np.load(self.filenames[id])[self.display_key]
-        action = np.load(self.filenames[id])['action'] if self.load_action else None
+        ep_key = None
+        if hasattr(self, "episode_keys"):
+            ep_key = self.episode_keys[id]
+            views = self.episode_to_views[ep_key]
+            fp = views[random.choice(list(views.keys()))]
+        else:
+            fp = self.filenames[id]
+
+        data = np.load(fp)
+        episode = data[self.display_key]
+        action = data['action'] if self.load_action else None
         if self.dataset_name == 'tfds_robonet' and action is not None:
             new_row = np.array([0, 0, 0, 0, 0]).reshape(1, -1)
             action = np.append(action, new_row, axis=0)
         images, actions = self.get_segment(episode, action)
-        images = torch.Tensor(np.array(images)).permute(0, 3, 1, 2)  # T, H, W, C -> T, C, H, W
+        images = torch.Tensor(np.array(images)).permute(
+            0, 3, 1, 2)  # T, H, W, C -> T, C, H, W
         if self.no_aug:
             images = self.centercrop(images)
         else:
             images = self.data_augmentation(images)
 
+        text_embed = None
+        if self.load_text:
+            if ep_key is None:
+                stem = Path(fp).stem
+                if stem.endswith("__head"):
+                    ep_key = stem[:-6]
+                elif stem.endswith("__hand"):
+                    ep_key = stem[:-6]
+                else:
+                    ep_key = stem
+            text = self.text_embed_map.get(ep_key, None)
+            if text is None:
+                if not self.text_missing_ok:
+                    raise KeyError(f"Missing text embedding for episode key: {ep_key}")
+                text = np.zeros((self.text_embed_dim,), dtype=np.float32)
+            text_embed = torch.from_numpy(text.astype(np.float32))
+
         if self.load_action:
             actions = torch.Tensor(np.array(actions))
+            if self.load_text:
+                return images, actions, text_embed
             return images, actions
-        else:
-            return images
+        if self.load_text:
+            return images, text_embed
+        return images
 
     def __len__(self):
         return self.size * 10000000  # infinity
 
 
 class MixRoboticDatasetv2(data.Dataset):
-    def __init__(self, parent_dir, datasets, stepsize=1, sthsth_root_path=None, **dataset_args):
+
+    def __init__(self,
+                 parent_dir,
+                 datasets,
+                 stepsize=1,
+                 sthsth_root_path=None,
+                 **dataset_args):
 
         # datasets: [(name, mix), ...]
         dataset_names = []
@@ -431,16 +641,14 @@ class MixRoboticDatasetv2(data.Dataset):
         frac_step_size = 3
         self.datasets = [
             SimpleRoboticDatasetv2(
-                parent_dir, dataset_name,
+                parent_dir,
+                dataset_name,
                 # get the stepsize for each dataset, stepsize should be at least 1
-                stepsize=max(round(stepsize * get_base_stepsize(dataset_name) / frac_step_size), 1),
-                **dataset_args
-            ) if dataset_name != 'sthsth' else
-            SomethingV2Dataset(
-                sthsth_root_path,
-                stepsize=1,
-                **dataset_args
-            )
+                stepsize=max(
+                    round(stepsize * get_base_stepsize(dataset_name) /
+                          frac_step_size), 1),
+                **dataset_args) if dataset_name != 'sthsth' else
+            SomethingV2Dataset(sthsth_root_path, stepsize=1, **dataset_args)
             for dataset_name in dataset_names
         ]
 
@@ -450,7 +658,9 @@ class MixRoboticDatasetv2(data.Dataset):
         self.num_datasets = len(datasets)
 
     def __getitem__(self, item):
-        dataset_index = np.random.choice(self.num_datasets, p=self.sample_weights / self.sample_weights.sum())
+        dataset_index = np.random.choice(self.num_datasets,
+                                         p=self.sample_weights /
+                                         self.sample_weights.sum())
         # item is not used
         return self.datasets[dataset_index][0]
 
@@ -459,14 +669,25 @@ class MixRoboticDatasetv2(data.Dataset):
 
 
 class SimpleRoboticDataLoaderv2(data.DataLoader):
-    def __init__(self, parent_dir, datasets, batch_size=2, num_workers=1, **dataset_args):
-        self.dataset = MixRoboticDatasetv2(parent_dir, datasets, **dataset_args)
-        super().__init__(self.dataset, batch_size=batch_size, num_workers=num_workers)
+
+    def __init__(self,
+                 parent_dir,
+                 datasets,
+                 batch_size=2,
+                 num_workers=1,
+                 **dataset_args):
+        self.dataset = MixRoboticDatasetv2(parent_dir, datasets,
+                                           **dataset_args)
+        super().__init__(self.dataset,
+                         batch_size=batch_size,
+                         num_workers=num_workers)
 
 
 class EvalDataset(data.Dataset):
+
     def __init__(
-        self, dataset_name,
+        self,
+        dataset_name,
         segment_length,
         image_size=256,
         load_action=False,
@@ -478,21 +699,28 @@ class EvalDataset(data.Dataset):
         self.load_action = load_action
 
         if dataset_name == 'bair_robot_pushing':
-            parent_dir = yaml.load(open('DATASET.yaml'), Loader=yaml.FullLoader)['bair_test_dataset']
+            parent_dir = yaml.load(open('DATASET.yaml'),
+                                   Loader=yaml.FullLoader)['bair_test_dataset']
             self.filenames = glob.glob(os.path.join(parent_dir, '*.npz'))
             self.filenames.sort()
         elif dataset_name == 'tfds_robonet':
-            parent_dir = yaml.load(open('DATASET.yaml'), Loader=yaml.FullLoader)['robonet_test_dataset']
+            parent_dir = yaml.load(
+                open('DATASET.yaml'),
+                Loader=yaml.FullLoader)['robonet_test_dataset']
             self.filenames = glob.glob(os.path.join(parent_dir, '*.npz'))
             self.filenames.sort()
         elif dataset_name == 'vp2_robodesk':
-            parent_dir = yaml.load(open('DATASET.yaml'), Loader=yaml.FullLoader)['robodesk_dataset']
-            self.filenames = glob.glob(os.path.join(parent_dir, '*', 'validation*', '*.npz'))
+            parent_dir = yaml.load(open('DATASET.yaml'),
+                                   Loader=yaml.FullLoader)['robodesk_dataset']
+            self.filenames = glob.glob(
+                os.path.join(parent_dir, '*', 'validation*', '*.npz'))
             self.filenames.sort()
             self.filenames.sort()
         elif dataset_name == 'vp2_robosuite':
-            parent_dir = yaml.load(open('DATASET.yaml'), Loader=yaml.FullLoader)['robosuite_dataset']
-            self.filenames = glob.glob(os.path.join(parent_dir, 'validation', '*.npz'))
+            parent_dir = yaml.load(open('DATASET.yaml'),
+                                   Loader=yaml.FullLoader)['robosuite_dataset']
+            self.filenames = glob.glob(
+                os.path.join(parent_dir, 'validation', '*.npz'))
             self.filenames.sort()
         else:
             raise NotImplementedError
@@ -500,8 +728,10 @@ class EvalDataset(data.Dataset):
         self.size = len(self.filenames)
         self.display_key = get_display_key(dataset_name)
         if self.size == 0:
-            raise ValueError(f"[EvalDataset] No test episodes found in {dataset_name}")
-        print(f"[EvalDataset] Find {self.size} test episodes in {dataset_name}")
+            raise ValueError(
+                f"[EvalDataset] No test episodes found in {dataset_name}")
+        print(
+            f"[EvalDataset] Find {self.size} test episodes in {dataset_name}")
 
     def data_augmentation(self, images):
         images = images / 255
@@ -511,12 +741,15 @@ class EvalDataset(data.Dataset):
 
     def get_segment(self, episode, action=None):
         if 'vp2' in self.dataset_name:
-            start = np.random.randint(max(len(episode) - self.segment_length + 1, 1))
+            start = np.random.randint(
+                max(len(episode) - self.segment_length + 1, 1))
         else:
             start = 0  # for test on downstream video prediction tasks
-        images = [step for step in episode[start: start + self.segment_length]]
+        images = [step for step in episode[start:start + self.segment_length]]
         if action is not None:
-            actions = [action for action in action[start: start + self.segment_length]]
+            actions = [
+                action for action in action[start:start + self.segment_length]
+            ]
         else:
             actions = None
         # if the episode is too short, repeat the last image
@@ -528,12 +761,14 @@ class EvalDataset(data.Dataset):
 
     def __getitem__(self, item):
         episode = np.load(self.filenames[item])[self.display_key]
-        action = np.load(self.filenames[item])['action'] if self.load_action else None
+        action = np.load(
+            self.filenames[item])['action'] if self.load_action else None
         if self.dataset_name == 'tfds_robonet' and action is not None:
             new_row = np.array([0, 0, 0, 0, 0]).reshape(1, -1)
             action = np.append(action, new_row, axis=0)
         images, actions = self.get_segment(episode, action)
-        images = torch.Tensor(np.array(images)).permute(0, 3, 1, 2)  # T, H, W, C -> T, C, H, W
+        images = torch.Tensor(np.array(images)).permute(
+            0, 3, 1, 2)  # T, H, W, C -> T, C, H, W
         images = self.data_augmentation(images)
 
         if self.load_action:
@@ -547,6 +782,17 @@ class EvalDataset(data.Dataset):
 
 
 class EvalDataLoader(data.DataLoader):
-    def __init__(self, dataset_name, segment_length, image_size, batch_size=2, num_workers=1, load_action=False, **dummy_args):
-        self.dataset = EvalDataset(dataset_name, segment_length, image_size, load_action)
-        super().__init__(self.dataset, batch_size=batch_size, num_workers=num_workers)
+
+    def __init__(self,
+                 dataset_name,
+                 segment_length,
+                 image_size,
+                 batch_size=2,
+                 num_workers=1,
+                 load_action=False,
+                 **dummy_args):
+        self.dataset = EvalDataset(dataset_name, segment_length, image_size,
+                                   load_action)
+        super().__init__(self.dataset,
+                         batch_size=batch_size,
+                         num_workers=num_workers)

@@ -354,6 +354,9 @@ def main():
             elif args.resolution == 256:
                 config = json.load(open("configs/ctx_vae/config.json"))
                 model = CompressiveVQModel(**config)
+            elif args.resolution == 128:
+                config = json.load(open("configs/ctx_vae128/config.json"))
+                model = CompressiveVQModel(**config)
             else:
                 raise NotImplementedError
         else:
@@ -625,6 +628,7 @@ def main():
                                                                                      return_dict=False,
                                                                                      return_loss=True,
                                                                                      segment_len=args.segment_length - args.context_length)
+
                     else:
                         raise NotImplementedError
                 else:
@@ -800,7 +804,9 @@ def main():
                             log_grad_norm(discriminator, accelerator, global_step)
                     else:
                         pass  # skip discriminator step if not started
-            # Checks if the accelerator has performed an optimization step behind the scenes
+            
+                # Checks if the accelerator has performed an optimization step behind the scenes
+
             if accelerator.sync_gradients:
                 global_step += 1
                 progress_bar.update(1)

@@ -26,7 +26,7 @@ from accelerate.logging import get_logger
 from accelerate.utils import set_seed, ProjectConfiguration
 from tqdm.auto import tqdm
 
-from safetensors.torch import load_file
+from safetensors.torch import load_file,save_file
 import transformers
 from transformers.models.llama.modeling_llama import LlamaRMSNorm
 from transformers import (
@@ -40,7 +40,7 @@ from transformers.utils import check_min_version, send_example_telemetry
 from transformers.utils.versions import require_version
 
 from ivideogpt.vq_model import CompressiveVQModel
-from ivideogpt.transformer import HeadModelWithAction
+from ivideogpt.transformer import HeadModelWithAction, HeadModelWithText
 from ivideogpt.utils.video_metric import Evaluator, FeatureStats
 from ivideogpt.data import *
 from peft import LoraConfig, TaskType, get_peft_model
@@ -98,8 +98,15 @@ def get_dataloaders(args):
         **augmentation_args,
         **segment_args,
         load_action=args.action_conditioned,
+        load_text=args.text_conditioned,
+        text_emb_path=args.text_emb_train_path,
+        text_missing_ok=args.text_missing_ok,
+        train_annotations_path=args.train_annotations_path,
+        eval_annotations_path=args.eval_annotations_path,
     )
     if args.use_eval_dataset:
+        if args.text_conditioned:
+            raise NotImplementedError("text_conditioned does not support --use_eval_dataset path.")
         assert len(DATASET_NAMED_MIXES[args.oxe_data_mixes_type]) == 1
         eval_dataloader = EvalDataLoader(
             dataset_name=DATASET_NAMED_MIXES[args.oxe_data_mixes_type][0][0],
@@ -121,6 +128,11 @@ def get_dataloaders(args):
             **augmentation_args,
             **segment_args,
             load_action=args.action_conditioned,
+            load_text=args.text_conditioned,
+            text_emb_path=args.text_emb_eval_path,
+            text_missing_ok=args.text_missing_ok,
+            train_annotations_path=args.train_annotations_path,
+            eval_annotations_path=args.eval_annotations_path,
         )
     return train_dataloader, eval_dataloader
 
@@ -155,6 +167,7 @@ def generate_multiple_times(
     model,
     gen_input,
     actions,
+    text_embeds,
     gen_kwargs,
     max_batch_size=None,
     verbose=False,
@@ -168,11 +181,16 @@ def generate_multiple_times(
     results = []
     rewards = []
     for i in trange(repeat_iters, disable=not verbose):
+        model_kwargs = {}
+        if actions is not None:
+            model_kwargs["action"] = actions.repeat(repeat_times, 1, 1)
+        if text_embeds is not None:
+            model_kwargs["text_embeds"] = text_embeds.repeat(repeat_times, 1)
         if reward_prediction:
             generated_tokens, reward = accelerator.unwrap_model(model).generate(
                 gen_input.repeat(repeat_times, 1),
                 **gen_kwargs,
-                **({'action': actions.repeat(repeat_times, 1, 1)} if actions is not None else {}),
+                **model_kwargs,
                 pad_token_id=50256,  # this is meaningless but supressing warning
             )
             results.append(generated_tokens)
@@ -181,7 +199,7 @@ def generate_multiple_times(
             generated_tokens = accelerator.unwrap_model(model).generate(
                 gen_input.repeat(repeat_times, 1),
                 **gen_kwargs,
-                **({'action': actions.repeat(repeat_times, 1, 1)} if actions is not None else {}),
+                **model_kwargs,
                 pad_token_id=50256,  # this is meaningless but supressing warning
             )
             results.append(generated_tokens)
@@ -289,6 +307,15 @@ def parse_args():
     parser.add_argument('--special_token', default=True, action='store_true')
     parser.add_argument('--action_conditioned', default=False, action='store_true')
     parser.add_argument('--action_dim', default=4, type=int, help='action dimension for the task')
+    parser.add_argument('--text_conditioned', default=False, action='store_true')
+    parser.add_argument('--text_emb_train_path', default=None, type=str)
+    parser.add_argument('--text_emb_eval_path', default=None, type=str)
+    parser.add_argument('--text_embed_dim', default=None, type=int)
+    parser.add_argument('--text_missing_ok', default=False, action='store_true')
+    parser.add_argument('--train_annotations_path',
+                        default='work_dirs/Datasets/90/annotations_train.json', type=str)
+    parser.add_argument('--eval_annotations_path',
+                        default='work_dirs/Datasets/90/annotations_eval.json', type=str)
     parser.add_argument('--embed_no_wd', default=False, action='store_true')
     parser.add_argument('--goal_conditioned', default=False, action='store_true')
 
@@ -303,6 +330,8 @@ def parse_args():
     parser.add_argument('--max_decode_batchsize', default=None, type=int)
     parser.add_argument('--eval_only', default=False, action='store_true')
     parser.add_argument('--log_gif_interval', default=10, type=int)
+    parser.add_argument('--eval_resume', default=False, action='store_true',
+                        help='For eval_libero_2view: skip windows whose outputs already exist.')
 
     args = parser.parse_args()
     args.model_type = args.config_name.split('/')[1]
@@ -314,6 +343,20 @@ def parse_args():
 
     assert not (args.action_conditioned and not args.special_token), \
         "Action conditioned model must have special token enabled."
+    assert not (args.text_conditioned and not args.special_token), \
+        "Text conditioned model must have special token enabled."
+    assert not (args.action_conditioned and args.text_conditioned), \
+        "action_conditioned + text_conditioned is not supported yet."
+
+    if args.text_conditioned:
+        if args.text_emb_train_path is None:
+            raise ValueError("--text_conditioned requires --text_emb_train_path")
+        if args.text_emb_eval_path is None:
+            default_eval = Path(args.text_emb_train_path).with_name("eval_text_emb.npz")
+            if default_eval.exists():
+                args.text_emb_eval_path = str(default_eval)
+            else:
+                args.text_emb_eval_path = args.text_emb_train_path
 
     return args
 
@@ -330,9 +373,15 @@ def evaluate(args, accelerator, tokenizer, model, eval_dataloader, evaluator, co
     for i, batch in enumerate(eval_dataloader):
         if i == args.max_eval_iters:
             break
+        actions = None
+        text_embeds = None
         if args.action_conditioned:
             pixel_values, actions = batch
             actions = actions.to(accelerator.device, non_blocking=True)
+            pixel_values = pixel_values.to(accelerator.device, non_blocking=True)
+        elif args.text_conditioned:
+            pixel_values, text_embeds = batch
+            text_embeds = text_embeds.to(accelerator.device, non_blocking=True)
             pixel_values = pixel_values.to(accelerator.device, non_blocking=True)
         else:
             pixel_values = batch.to(accelerator.device, non_blocking=True)
@@ -360,6 +409,8 @@ def evaluate(args, accelerator, tokenizer, model, eval_dataloader, evaluator, co
         model_input = {'input_ids': tokens, 'labels': labels}
         if args.action_conditioned:
             model_input['action'] = actions
+        if args.text_conditioned:
+            model_input['text_embeds'] = text_embeds
 
         if args.reward_prediction:
             if accelerator.num_processes > 1:
@@ -378,12 +429,11 @@ def evaluate(args, accelerator, tokenizer, model, eval_dataloader, evaluator, co
         # predict next frames
         if (i % args.log_gif_interval == 0 and accelerator.is_main_process) or args.use_frame_metrics or args.use_fvd:
             if args.special_token:
-                gen_input = tokens[:, :args.context_length * (256 + 1)]  # TODO: magic number
-                # gen_input = tokens[:, :2 * (256 + 1)]  # TODO: magic number
-                max_new_tokens = (1 + 16) * (args.segment_length - args.context_length) - 1
+                gen_input = tokens[:, :args.prelude_tokens_num + 1]
+                max_new_tokens = (args.tokens_per_dyna + 1) * (args.segment_length - args.context_length) - 1
             else:
-                gen_input = tokens[:, :args.context_length * 256]
-                max_new_tokens = 16 * (args.segment_length - args.context_length)
+                gen_input = tokens[:, :args.context_length * args.tokens_per_ctx]
+                max_new_tokens = args.tokens_per_dyna * (args.segment_length - args.context_length)
             # generated_tokens = accelerator.unwrap_model(model).generate(
             #     gen_input,
             #     do_sample=True,
@@ -395,7 +445,9 @@ def evaluate(args, accelerator, tokenizer, model, eval_dataloader, evaluator, co
             if args.reward_prediction:
                 generated_tokens, rewards = generate_multiple_times(
                     args.eval_generate_times,
-                    accelerator, model, gen_input, actions if args.action_conditioned else None,
+                    accelerator, model, gen_input,
+                    actions if args.action_conditioned else None,
+                    text_embeds if args.text_conditioned else None,
                     gen_kwargs={
                         'do_sample': True,
                         'temperature': 1.0,
@@ -410,7 +462,9 @@ def evaluate(args, accelerator, tokenizer, model, eval_dataloader, evaluator, co
             else:
                 generated_tokens = generate_multiple_times(
                     args.eval_generate_times,
-                    accelerator, model, gen_input, actions if args.action_conditioned else None,
+                    accelerator, model, gen_input,
+                    actions if args.action_conditioned else None,
+                    text_embeds if args.text_conditioned else None,
                     gen_kwargs={
                         'do_sample': True,
                         'temperature': 1.0,
@@ -510,6 +564,412 @@ def evaluate(args, accelerator, tokenizer, model, eval_dataloader, evaluator, co
         return eval_logs
     else:
         return None
+    
+@torch.no_grad
+def evaluate_libero_2view(args, accelerator, tokenizer, model, eval_dataloader, evaluator, completed_steps):
+    model.eval()
+
+    rank = accelerator.process_index
+    world_size = accelerator.num_processes
+
+    if args.context_length != 2:
+        raise ValueError(f"evaluate_libero_2view expects context_length=2, got {args.context_length}")
+
+    dataset_root = Path(args.dataset_path) / "90"
+    save_root = Path("/shared/lw/infer_text_cond")
+    display_key = "image"
+    window_stride = 40
+    pred_len = args.segment_length - args.context_length
+    gif_fps = 30
+
+    text_embed_map = None
+    if args.text_conditioned:
+        if args.text_emb_eval_path is None:
+            raise ValueError("--eval_libero_2view with --text_conditioned requires --text_emb_eval_path")
+        text_npz_path = Path(args.text_emb_eval_path)
+        if not text_npz_path.exists():
+            raise FileNotFoundError(f"text embedding file not found: {text_npz_path}")
+        text_npz = np.load(text_npz_path, allow_pickle=True)
+        episode_keys = text_npz["episode_keys"]
+        text_embeds = text_npz["text_embeds"].astype(np.float32)
+        if episode_keys.shape[0] != text_embeds.shape[0]:
+            raise ValueError(
+                f"text embedding file mismatch: keys={episode_keys.shape[0]} embeds={text_embeds.shape[0]}"
+            )
+        text_embed_map = {str(k): text_embeds[i] for i, k in enumerate(episode_keys)}
+
+    if pred_len <= 0:
+        raise ValueError(f"invalid pred_len={pred_len}, check segment_length/context_length")
+    if not dataset_root.exists():
+        raise FileNotFoundError(f"dataset directory not found: {dataset_root}")
+
+    episode_to_views, test_keys = collect_libero_test_episodes(dataset_root, args.eval_annotations_path)
+    local_test_keys = test_keys[rank::world_size]
+    save_root.mkdir(parents=True, exist_ok=True)
+
+    def _build_start_list(overall_len):
+        if overall_len <= 0:
+            return []
+        max_start = overall_len - window_stride
+        if max_start >= 0:
+            starts = list(range(0, max_start + 1, window_stride))
+        else:
+            starts = [0]
+        next_start = starts[-1] + window_stride
+        while next_start < overall_len:
+            starts.append(next_start)
+            next_start += window_stride
+        return starts
+
+    def _pad_frames(frames, target_len):
+        cur = frames.shape[0]
+        if cur >= target_len:
+            return frames[:target_len]
+        pad_n = target_len - cur
+        return torch.cat([frames, frames[-1:].repeat(pad_n, 1, 1, 1)], dim=0)
+
+    def _clip_done(task_name, episode_id, start):
+        out_dir = save_root / task_name / f"{episode_id}_{start}"
+        need_files = [
+            out_dir / "head.gt.npy",
+            out_dir / "head.pred.npy",
+            out_dir / "hand.gt.npy",
+            out_dir / "hand.pred.npy",
+            out_dir / "comparison.mp4",
+        ]
+        return all(p.exists() for p in need_files)
+
+    total_clips = 0
+    used_episodes = 0
+    skipped_episodes = 0
+    resumed_skipped = 0
+
+    planned_clips = 0
+    for ep_key in local_test_keys:
+        views = episode_to_views[ep_key]
+        if "head" not in views or "hand" not in views:
+            raise ValueError(f"Missing head/hand views for eval episode: {ep_key}")
+        with np.load(views["head"]) as head_npz, np.load(views["hand"]) as hand_npz:
+            head_len = head_npz[display_key].shape[0]
+            hand_len = hand_npz[display_key].shape[0]
+            if args.action_conditioned:
+                if "action" not in head_npz or "action" not in hand_npz:
+                    raise ValueError(f"Missing action field for eval episode: {ep_key}")
+                head_act_len = head_npz["action"].shape[0]
+                hand_act_len = hand_npz["action"].shape[0]
+            else:
+                head_act_len = head_len
+                hand_act_len = hand_len
+            overall_len = min(head_len, hand_len, head_act_len, hand_act_len)
+            if "__" in ep_key:
+                task_name, episode_id = ep_key.rsplit("__", 1)
+            else:
+                task_name, episode_id = ep_key, "unknown"
+            for start in _build_start_list(overall_len):
+                if args.eval_resume and _clip_done(task_name, episode_id, start):
+                    continue
+                planned_clips += 1
+
+    clip_bar = tqdm(total=planned_clips, desc=f"infer clips (rank {rank})", disable=not accelerator.is_local_main_process)
+    ep_bar = tqdm(local_test_keys, desc=f"validation_libero_2view (rank {rank})", disable=not accelerator.is_local_main_process)
+
+    for ep_key in ep_bar:
+        views = episode_to_views[ep_key]
+        if "head" not in views or "hand" not in views:
+            raise ValueError(f"Missing head/hand views for eval episode: {ep_key}")
+
+        head_full, head_actions_full = load_episode_npz_full(
+            views["head"], display_key, args.action_conditioned, args.resolution
+        )
+        hand_full, hand_actions_full = load_episode_npz_full(
+            views["hand"], display_key, args.action_conditioned, args.resolution
+        )
+
+        if args.action_conditioned:
+            if head_actions_full is None or hand_actions_full is None:
+                raise ValueError(f"Missing action tensor for eval episode: {ep_key}")
+            if head_actions_full.shape[-1] != args.action_dim or hand_actions_full.shape[-1] != args.action_dim:
+                raise ValueError(
+                    f"action dim mismatch in {ep_key}: head={head_actions_full.shape[-1]} "
+                    f"hand={hand_actions_full.shape[-1]} expected={args.action_dim}"
+                )
+
+        overall_len = min(
+            len(head_full),
+            len(hand_full),
+            len(head_actions_full) if head_actions_full is not None else len(head_full),
+            len(hand_actions_full) if hand_actions_full is not None else len(hand_full),
+        )
+
+        start_list = _build_start_list(overall_len)
+        if len(start_list) == 0:
+            raise ValueError(f"No valid start window for eval episode: {ep_key}, overall_len={overall_len}")
+
+        used_episodes += 1
+
+        if "__" in ep_key:
+            task_name, episode_id = ep_key.rsplit("__", 1)
+        else:
+            task_name, episode_id = ep_key, "unknown"
+
+        ep_text_embed = None
+        if args.text_conditioned:
+            text_vec = text_embed_map.get(ep_key, None)
+            if text_vec is None:
+                raise KeyError(f"Missing text embedding for eval episode key: {ep_key}")
+            ep_text_embed = torch.from_numpy(text_vec.astype(np.float32)).unsqueeze(0).to(
+                accelerator.device, non_blocking=True
+            )
+
+        for start in start_list:
+            if args.eval_resume and _clip_done(task_name, episode_id, start):
+                resumed_skipped += 1
+                continue
+
+            if start == 0:
+                hist_idx = np.array([0, 0], dtype=np.int64)
+            else:
+                hist_idx = np.array([start - 2, start - 1], dtype=np.int64)
+
+            future_len = min(pred_len, overall_len - start)
+            if future_len <= 0:
+                continue
+            fut_idx = np.arange(start, start + future_len, dtype=np.int64)
+
+            def _prepare_view(images, actions):
+                hist_images = images[hist_idx]
+                fut_images = images[fut_idx]
+                input_images = torch.cat([hist_images, fut_images], dim=0)
+                if actions is None:
+                    input_actions = None
+                else:
+                    hist_actions = actions[hist_idx]
+                    fut_actions = actions[fut_idx]
+                    input_actions = torch.cat([hist_actions, fut_actions], dim=0)
+                input_images, input_actions = pad_to_length(input_images, input_actions, args.segment_length)
+                return input_images, input_actions, fut_images
+
+            head_inp, head_act_inp, head_gt_future = _prepare_view(head_full, head_actions_full)
+            hand_inp, hand_act_inp, hand_gt_future = _prepare_view(hand_full, hand_actions_full)
+
+            def _predict_one_view(input_images, input_actions, input_text):
+                pixel_values = input_images.unsqueeze(0).to(accelerator.device, non_blocking=True)
+                actions = None
+                if args.action_conditioned:
+                    actions = input_actions.unsqueeze(0).to(accelerator.device, non_blocking=True)
+
+                tokens, _ = accelerator.unwrap_model(tokenizer).tokenize(pixel_values, args.context_length)
+
+                if args.special_token:
+                    gen_input = tokens[:, :args.prelude_tokens_num + 1]
+                    max_new_tokens = (args.tokens_per_dyna + 1) * (args.segment_length - args.context_length) - 1
+                else:
+                    gen_input = tokens[:, :args.context_length * args.tokens_per_ctx]
+                    max_new_tokens = args.tokens_per_dyna * (args.segment_length - args.context_length)
+
+                gen_kwargs = {
+                    "do_sample": True,
+                    "temperature": 1.0,
+                    "top_k": 100,
+                    "max_new_tokens": max_new_tokens,
+                    "pad_token_id": 50256,
+                }
+
+                if args.action_conditioned:
+                    generated_tokens = accelerator.unwrap_model(model).generate(gen_input, action=actions, **gen_kwargs)
+                elif args.text_conditioned:
+                    generated_tokens = accelerator.unwrap_model(model).generate(gen_input, text_embeds=input_text, **gen_kwargs)
+                else:
+                    generated_tokens = accelerator.unwrap_model(model).generate(gen_input, **gen_kwargs)
+
+                recon_output = accelerator.unwrap_model(tokenizer).detokenize(
+                    generated_tokens, args.context_length
+                ).clamp(0.0, 1.0)
+                return recon_output[0, args.context_length:args.context_length + pred_len].cpu()
+
+            head_pred = _predict_one_view(head_inp, head_act_inp, ep_text_embed)
+            hand_pred = _predict_one_view(hand_inp, hand_act_inp, ep_text_embed)
+
+            head_pred_valid = head_pred[:future_len]
+            hand_pred_valid = hand_pred[:future_len]
+
+            head_gt_save = _pad_frames(head_gt_future, pred_len)
+            hand_gt_save = _pad_frames(hand_gt_future, pred_len)
+            head_pred_save = _pad_frames(head_pred_valid, pred_len)
+            hand_pred_save = _pad_frames(hand_pred_valid, pred_len)
+
+            out_dir = save_root / task_name / f"{episode_id}_{start}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            np.save(out_dir / "head.gt.npy", np.clip(np.rint(head_gt_save.permute(0, 2, 3, 1).cpu().numpy() * 255.0), 0, 255).astype(np.int32))
+            np.save(out_dir / "head.pred.npy", np.clip(np.rint(head_pred_save.permute(0, 2, 3, 1).cpu().numpy() * 255.0), 0, 255).astype(np.int32))
+            np.save(out_dir / "hand.gt.npy", np.clip(np.rint(hand_gt_save.permute(0, 2, 3, 1).cpu().numpy() * 255.0), 0, 255).astype(np.int32))
+            np.save(out_dir / "hand.pred.npy", np.clip(np.rint(hand_pred_save.permute(0, 2, 3, 1).cpu().numpy() * 255.0), 0, 255).astype(np.int32))
+
+            frames = compose_2x2_frames(head_gt_save, head_pred_save, hand_gt_save, hand_pred_save)
+            imageio.mimsave(str(out_dir / "comparison.mp4"), frames, fps=gif_fps)
+
+            total_clips += 1
+            clip_bar.update(1)
+
+    clip_bar.close()
+
+    accelerator.wait_for_everyone()
+    local_stats = torch.tensor(
+        [used_episodes, total_clips, skipped_episodes, resumed_skipped],
+        dtype=torch.long,
+        device=accelerator.device,
+    )
+    gathered_stats = accelerator.gather(local_stats).view(world_size, 4)
+
+    if accelerator.is_main_process:
+        eval_logs = {
+            "eval/libero_2view_episodes": int(gathered_stats[:, 0].sum().item()),
+            "eval/libero_2view_clips": int(gathered_stats[:, 1].sum().item()),
+            "eval/libero_2view_skipped": int(gathered_stats[:, 2].sum().item()),
+            "eval/libero_2view_resume_skipped": int(gathered_stats[:, 3].sum().item()),
+        }
+        accelerator.log(eval_logs, step=completed_steps)
+    else:
+        eval_logs = None
+
+    accelerator.wait_for_everyone()
+    model.train()
+    return eval_logs
+
+def collect_libero_test_episodes(dataset_root, eval_annotations_path):
+    files = sorted(dataset_root.glob("*.npz"))
+    episode_to_views = {}
+    for fp in files:
+        stem = fp.stem
+        if stem.endswith("__head"):
+            ep_key, view = stem[:-6], "head"
+        elif stem.endswith("__hand"):
+            ep_key, view = stem[:-6], "hand"
+        else:
+            continue
+        if ep_key not in episode_to_views:
+            episode_to_views[ep_key] = {}
+        episode_to_views[ep_key][view] = fp
+
+    ann_path = Path(eval_annotations_path) if eval_annotations_path is not None else None
+    if ann_path is None or not ann_path.exists():
+        raise FileNotFoundError(
+            f"--eval_libero_2view requires a valid --eval_annotations_path, got: {eval_annotations_path}"
+        )
+
+    with open(ann_path, "r") as f:
+        ann_items = json.load(f)
+
+    eval_keys = []
+    seen = set()
+    for row in ann_items:
+        action_path = row.get("actions", "")
+        if not isinstance(action_path, str):
+            continue
+        norm = action_path.replace("\\", "/")
+        if norm.endswith("/actions.npy"):
+            norm = norm[:-len("/actions.npy")]
+        elif norm.endswith("actions.npy"):
+            norm = norm[:-len("actions.npy")].rstrip("/")
+        else:
+            continue
+        if "/" not in norm:
+            continue
+        task_name, ep_id = norm.rsplit("/", 1)
+        ep_key = f"{task_name}__{ep_id}"
+        if ep_key not in seen:
+            eval_keys.append(ep_key)
+            seen.add(ep_key)
+
+    if len(eval_keys) == 0:
+        raise ValueError(f"No valid eval episodes parsed from annotations: {ann_path}")
+
+    missing_on_disk = [k for k in eval_keys if k not in episode_to_views]
+    if len(missing_on_disk) > 0:
+        preview = ", ".join(missing_on_disk[:5])
+        raise FileNotFoundError(
+            f"Eval annotations reference episodes missing in dataset ({len(missing_on_disk)}): {preview}"
+        )
+
+    return episode_to_views, eval_keys
+
+
+def load_episode_npz_full(npz_path, display_key, load_action, resolution):
+    data = np.load(npz_path)
+    images = torch.from_numpy(data[display_key]).float().permute(0, 3, 1, 2) / 255.0
+    images = torch.nn.functional.interpolate(
+        images, size=(resolution, resolution), mode="bilinear", align_corners=False
+    )
+
+    actions = None
+    if load_action:
+        actions = torch.from_numpy(data["action"]).float()
+        if actions.ndim == 1:
+            actions = actions.unsqueeze(-1)
+    return images, actions
+
+
+def slice_with_stepsize(images, actions, start, length, stepsize):
+    eps_len = len(images)
+    idx = [min(start + i * stepsize, eps_len - 1) for i in range(length)]
+    img = images[idx]
+    act = actions[idx] if actions is not None else None
+    return img, act
+
+
+def pad_to_length(images, actions, target_len):
+    cur_len = images.shape[0]
+    if cur_len >= target_len:
+        return images, actions
+
+    pad_n = target_len - cur_len
+    images = torch.cat([images, images[-1:].repeat(pad_n, 1, 1, 1)], dim=0)
+    if actions is not None:
+        actions = torch.cat([actions, actions[-1:].repeat(pad_n, 1)], dim=0)
+    return images, actions
+
+
+def to_u8_frame(x):
+    return (x.permute(1, 2, 0).numpy() * 255.0).clip(0, 255).astype(np.uint8)
+
+
+def compose_2x2_frames(gt_head, pred_head, gt_hand, pred_hand):
+    total = min(len(gt_head), len(pred_head), len(gt_hand), len(pred_hand))
+    frames = []
+    for t in range(total):
+        top = np.concatenate([to_u8_frame(gt_head[t]), to_u8_frame(gt_hand[t])], axis=1)
+        bottom = np.concatenate([to_u8_frame(pred_head[t]), to_u8_frame(pred_hand[t])], axis=1)
+        frames.append(np.concatenate([top, bottom], axis=0))
+    return frames
+
+
+def _parse_args_with_eval_libero_2view():
+    eval_flag = "--eval_libero_2view"
+    use_eval_libero = eval_flag in sys.argv
+    original_argv = None
+    if use_eval_libero:
+        original_argv = list(sys.argv)
+        sys.argv = [x for x in sys.argv if x != eval_flag]
+    try:
+        args = _ORIGINAL_PARSE_ARGS()
+    finally:
+        if original_argv is not None:
+            sys.argv = original_argv
+    args.eval_libero_2view = use_eval_libero
+    return args
+
+
+def _evaluate_dispatch(args, accelerator, tokenizer, model, eval_dataloader, evaluator, completed_steps):
+    if getattr(args, "eval_libero_2view", False):
+        return evaluate_libero_2view(args, accelerator, tokenizer, model, eval_dataloader, evaluator, completed_steps)
+    return _ORIGINAL_EVALUATE(args, accelerator, tokenizer, model, eval_dataloader, evaluator, completed_steps)
+
+
+_ORIGINAL_PARSE_ARGS = parse_args
+parse_args = _parse_args_with_eval_libero_2view
+_ORIGINAL_EVALUATE = evaluate
+evaluate = _evaluate_dispatch
 
 
 def plot_gif(x, postfix=''):
@@ -580,6 +1040,14 @@ def start_train():
     # download model & vocab.
     train_dataloader, eval_dataloader = get_dataloaders(args)
     tokenizer, vocab_size = get_tokenizer(args)
+    ctx_res = int(tokenizer.config.get("max_att_resolution", args.resolution // 4))
+    patch = int(getattr(tokenizer, "patch_size", 4))
+    tokens_per_ctx = ctx_res * ctx_res
+    tokens_per_dyna = (ctx_res // patch) ** 2
+
+    args.tokens_per_ctx = tokens_per_ctx
+    args.tokens_per_dyna = tokens_per_dyna
+    args.prelude_tokens_num = args.context_length * (tokens_per_ctx + 1) - 1  # special_token=True path
 
     if args.config_name:
         config = AutoConfig.from_pretrained(
@@ -600,13 +1068,35 @@ def start_train():
         print("gradient checkpointing enabled")
 
     if args.action_conditioned:
-        # TODO: magic number
-        perlude_tokens_num = (256 + 1) * args.context_length - 1
-        tokens_per_dyna = 16
-        model = HeadModelWithAction(model, action_dim=args.action_dim, prelude_tokens_num=perlude_tokens_num,
-                                    tokens_num_per_dyna=tokens_per_dyna, context=args.context_length,
-                                    segment_length=args.segment_length, model_type=args.model_type,
-                                    reward_prediction=args.reward_prediction, action_recon=args.action_recon)
+        perlude_tokens_num = args.prelude_tokens_num
+        tokens_per_dyna = args.tokens_per_dyna
+        model = HeadModelWithAction(
+            model,
+            action_dim=args.action_dim,
+            prelude_tokens_num=perlude_tokens_num,
+            tokens_num_per_dyna=tokens_per_dyna,
+            context=args.context_length,
+            segment_length=args.segment_length,
+            model_type=args.model_type,
+            reward_prediction=args.reward_prediction,
+            action_recon=args.action_recon,
+        )
+    elif args.text_conditioned:
+        if args.text_embed_dim is None:
+            text_meta = np.load(args.text_emb_train_path, allow_pickle=True)
+            args.text_embed_dim = int(text_meta["text_embeds"].shape[1])
+        perlude_tokens_num = args.prelude_tokens_num
+        tokens_per_dyna = args.tokens_per_dyna
+        model = HeadModelWithText(
+            model,
+            text_embed_dim=args.text_embed_dim,
+            prelude_tokens_num=perlude_tokens_num,
+            tokens_num_per_dyna=tokens_per_dyna,
+            context=args.context_length,
+            segment_length=args.segment_length,
+            model_type=args.model_type,
+            reward_prediction=args.reward_prediction,
+        )
 
     if args.pretrained_transformer_path is not None:
         state_dict = load_file(os.path.join(args.pretrained_transformer_path, 'model.safetensors'))
@@ -627,7 +1117,7 @@ def start_train():
                                  target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj",
                                                  "up_proj", "down_proj", "embed_tokens", "lm_head"],  # ! only for llama
                                  )
-        if args.action_conditioned:
+        if args.action_conditioned or args.text_conditioned:
             model.llm = get_peft_model(model.llm, peft_config)
         else:
             model = get_peft_model(model, peft_config)
@@ -764,9 +1254,15 @@ def start_train():
             active_dataloader = train_dataloader
 
         for step, batch in enumerate(active_dataloader):
+            actions = None
+            text_embeds = None
             if args.action_conditioned:
                 pixel_values, actions = batch
                 actions = actions.to(accelerator.device, non_blocking=True)
+                pixel_values = pixel_values.to(accelerator.device, non_blocking=True)
+            elif args.text_conditioned:
+                pixel_values, text_embeds = batch
+                text_embeds = text_embeds.to(accelerator.device, non_blocking=True)
                 pixel_values = pixel_values.to(accelerator.device, non_blocking=True)
             else:
                 pixel_values = batch.to(accelerator.device, non_blocking=True)
@@ -784,6 +1280,8 @@ def start_train():
                 }
                 if args.action_conditioned:
                     model_input['action'] = actions
+                if args.text_conditioned:
+                    model_input['text_embeds'] = text_embeds
 
             with accelerator.accumulate(model):
                 if args.reward_prediction:
@@ -857,9 +1355,15 @@ def start_train():
     if args.output_dir is not None:
         accelerator.wait_for_everyone()
         unwrapped_model = accelerator.unwrap_model(model)
-        unwrapped_model.save_pretrained(
-            args.output_dir, is_main_process=accelerator.is_main_process, save_function=accelerator.save
-        )
+        if hasattr(unwrapped_model, "save_pretrained"):
+          unwrapped_model.save_pretrained(
+              args.output_dir, is_main_process=accelerator.is_main_process, save_function=accelerator.save
+          )
+        else:
+            if accelerator.is_main_process:
+                save_file(unwrapped_model.state_dict(), os.path.join(args.output_dir, "model.safetensors"))
+                if hasattr(unwrapped_model, "llm") and hasattr(unwrapped_model.llm, "config"):
+                    unwrapped_model.llm.config.save_pretrained(args.output_dir)
 
 
 if __name__ == "__main__":

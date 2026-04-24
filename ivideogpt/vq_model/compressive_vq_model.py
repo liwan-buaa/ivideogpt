@@ -124,6 +124,7 @@ class CompressiveVQModel(ModelMixin, ConfigMixin):
         self.post_quant_linear = nn.Linear(vq_embed_dim, self.dyna_latent_channels * self.patch_size * self.patch_size)
 
         # decoders
+        decoder_init_resolution = resolution // (2 ** (len(block_out_channels) - 1))
         self.cond_decoder = ConditionalDecoder(
             in_channels=self.dyna_latent_channels,
             out_channels=out_channels,
@@ -135,7 +136,7 @@ class CompressiveVQModel(ModelMixin, ConfigMixin):
             norm_type=norm_type,
             mid_block_add_attention=True,
             max_att_resolution=max_att_resolution,
-            init_resolution=16,  # TODO: magic number
+            init_resolution=decoder_init_resolution,  # TODO: magic number
             context_length=context_length,
         )
 
@@ -222,8 +223,8 @@ class CompressiveVQModel(ModelMixin, ConfigMixin):
     @apply_forward_hook
     def detokenize(self, indices, context_length: int = 0, cache=None, return_cache=False):
         assert context_length == self.context_length  # TODO: fix
-        ctx_res = 16  # TODO: magic number
-        dyn_res = 4
+        ctx_res = int(self.config.get("max_att_resolution", self.resolution // 4))
+        dyn_res = ctx_res // self.patch_size
         B = indices.shape[0]
 
         # extract embeddings
