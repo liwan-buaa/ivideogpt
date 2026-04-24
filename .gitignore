@@ -1,13 +1,21 @@
-.DS_Store
-__pycache__
-pretrained_models
-outputs
-util_scripts
-tmp
-log_*
-mbrl/demonstrations
-.gitignore
-*_preprocessed
-*.log
-.git
-work_dirs
+# large artifacts
+work_dirs/
+log_vqgan/
+log_trm/
+pretrained_models/
+
+# large data/checkpoints
+*.npz
+*.npy
+*.mp4
+*.gif
+*.safetensors
+*.pth
+*.pt
+*.tar
+*.tar.gz
+*.zip
+
+# python cache
+__pycache__/
+*.pyc
